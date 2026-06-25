@@ -1,0 +1,13 @@
+.x_archive/auth/
+reports/
+site/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+.env
+.env.*
+*.local

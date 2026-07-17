@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import argparse
 import re
+import sys
 from collections.abc import Iterable, MutableMapping, Sequence
 from pathlib import Path
 from urllib.parse import urlparse
 
+from x_archive.auth import AuthLoginError, run_auth_login
 from x_archive.media import download_media_for_records
 from x_archive.models import (
     ArchiveItemResult,
@@ -170,6 +172,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     subparsers = parser.add_subparsers(dest="command")
 
+    auth = subparsers.add_parser("auth", help="Manage the X login state.")
+    auth_subparsers = auth.add_subparsers(dest="auth_command", required=True)
+    auth_login = auth_subparsers.add_parser("login", help="Open Chrome and save X cookies.")
+    auth_login.add_argument("--auth-state", default=".x_archive/auth/default.json")
+    auth_login.add_argument("--profile-dir", default=".x_archive/chrome-profile")
+    auth_login.add_argument("--chrome", help="Path to chrome.exe.")
+
     archive_url = subparsers.add_parser("archive-url", help="Archive one tweet URL.")
     archive_url.add_argument("url")
     _add_archive_options(archive_url)
@@ -273,5 +282,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command is None:
         parser.print_help()
         return 0
+
+    if args.command == "auth" and args.auth_command == "login":
+        try:
+            return run_auth_login(
+                auth_path=args.auth_state,
+                profile_path=args.profile_dir,
+                chrome_path=args.chrome,
+            )
+        except AuthLoginError as exc:
+            print(f"登录失败：{exc}", file=sys.stderr)
+            return 1
 
     return run_archive_command(args)

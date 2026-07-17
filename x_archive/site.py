@@ -46,8 +46,11 @@ def write_archive_site(records: list[TweetRecord], *, docs_dir: Path | str = Pat
     for record in by_tweet_id.values():
         try:
             page_path = tweet_page_path(record, docs_dir=docs_dir)
-            existed = page_path.exists()
+            stale_pages = _stale_tweet_pages(record, page_path=page_path, docs_dir=docs_dir)
+            existed = page_path.exists() or bool(stale_pages)
             page_path.parent.mkdir(parents=True, exist_ok=True)
+            for stale_page in stale_pages:
+                stale_page.unlink()
             page_path.write_text(
                 render_tweet_markdown(record, page_path=page_path, docs_dir=docs_dir),
                 encoding="utf-8",
@@ -92,7 +95,33 @@ def tweet_page_path(record: TweetRecord, *, docs_dir: Path | str = Path("docs"))
     published = record.published_at or "unknown-date"
     year = published[:4] if len(published) >= 4 else "unknown"
     month = published[5:7] if len(published) >= 7 else "unknown"
-    return docs_dir / "tweets" / year / month / f"{record.tweet_id}.md"
+    stem = _safe_filename_part(record.title or record.tweet_id)
+    return docs_dir / "tweets" / year / month / f"{stem}.md"
+
+
+def _stale_tweet_pages(record: TweetRecord, *, page_path: Path, docs_dir: Path) -> list[Path]:
+    tweets_dir = docs_dir / "tweets"
+    if not tweets_dir.exists():
+        return []
+
+    stale: list[Path] = []
+    needle = f'tweet_id: "{record.tweet_id}"'
+    for candidate in tweets_dir.glob("*/*/*.md"):
+        if candidate == page_path:
+            continue
+        try:
+            if needle in candidate.read_text(encoding="utf-8"):
+                stale.append(candidate)
+        except OSError:
+            continue
+    return stale
+
+
+def _safe_filename_part(value: str) -> str:
+    invalid = set('<>:"/\\|?*')
+    safe = "".join("_" if char in invalid or ord(char) < 32 else char for char in value)
+    safe = " ".join(safe.split()).strip(" .")
+    return safe or "unknown"
 
 
 def _write_home_index(docs_dir: Path) -> None:
@@ -125,9 +154,15 @@ def _write_tweets_index(docs_dir: Path) -> None:
             continue
         seen_targets.add(target)
         title = _read_title(page)
-        lines.append(f"- [{title}]({target})")
+        lines.append(f"- [{title}]({_markdown_link_target(target)})")
     lines.append("")
     (docs_dir / "tweets" / "index.md").write_text("\n".join(lines), encoding="utf-8")
+
+
+def _markdown_link_target(target: str) -> str:
+    if any(char.isspace() or char in "()" for char in target):
+        return f"<{target}>"
+    return target
 
 
 def _write_robots(docs_dir: Path) -> None:

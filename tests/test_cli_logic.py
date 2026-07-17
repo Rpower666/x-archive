@@ -72,6 +72,13 @@ class ArchiveUrlsTests(unittest.TestCase):
 
 
 class CliIntegrationTests(unittest.TestCase):
+    def test_auth_login_dispatches_to_login_workflow(self):
+        with patch("x_archive.cli.run_auth_login", return_value=0) as login:
+            exit_code = cli.main(["auth", "login"])
+
+        self.assertEqual(exit_code, 0)
+        login.assert_called_once()
+
     def test_default_provider_is_x_playwright_with_auth_state_path(self):
         created_paths = []
 

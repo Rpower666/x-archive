@@ -11,3 +11,6 @@ venv/
 .env
 .env.*
 *.local
+.x_archive/chrome-profile/
+.vscode/
+*.egg-info/

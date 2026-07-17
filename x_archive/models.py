@@ -35,15 +35,24 @@ MediaRecord = TweetMedia
 
 
 @dataclass(slots=True)
+class TweetContentBlock:
+    block_type: str
+    text: str = ""
+    media: TweetMedia | None = None
+
+
+@dataclass(slots=True)
 class TweetRecord:
     tweet_id: str
     url: str
+    title: str | None = None
     author_name: str | None = None
     author_username: str | None = None
     published_at: str | None = None
     archived_at: str | None = None
     text: str = ""
     media: list[TweetMedia] = field(default_factory=list)
+    content_blocks: list[TweetContentBlock] = field(default_factory=list)
     quoted_tweet: "TweetRecord | None" = None
     retweeted_tweet: "TweetRecord | None" = None
     reply_to: str | None = None

@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from .models import TweetMedia, TweetRecord
+from .models import TweetContentBlock, TweetMedia, TweetRecord
 
 
 def render_tweet_markdown(
@@ -14,10 +14,12 @@ def render_tweet_markdown(
     page_path = Path(page_path)
     docs_dir = Path(docs_dir)
     published_date = _date_part(record.published_at)
+    heading = _heading(record, published_date=published_date)
     lines: list[str] = [
         "---",
         "source: x",
         f'tweet_id: "{_escape_yaml(record.tweet_id)}"',
+        f'title: "{_escape_yaml(record.title or "")}"',
         f'url: "{_escape_yaml(record.url)}"',
         f'author: "@{_escape_yaml(_username(record.author_username))}"',
         f'author_name: "{_escape_yaml(record.author_name)}"',
@@ -31,18 +33,22 @@ def render_tweet_markdown(
     else:
         lines.append("tags: []")
 
-    lines.extend(
-        [
-            "---",
-            "",
-            f"# @{_username(record.author_username)}: {published_date}",
-            "",
-            record.text.rstrip(),
-            "",
-        ]
-    )
+    lines.extend(["---", "", f"# {heading}", ""])
 
-    if record.media:
+    body_lines = _render_content_blocks(
+        record.content_blocks,
+        page_path=page_path,
+        docs_dir=docs_dir,
+        title=record.title,
+    )
+    if not body_lines:
+        body_lines = _render_text_lines(record.text)
+
+    if body_lines:
+        lines.extend(body_lines)
+        lines.append("")
+
+    if record.media and not record.content_blocks:
         lines.extend(["## Media", ""])
         for media in record.media:
             lines.append(_render_media(media, page_path=page_path, docs_dir=docs_dir))
@@ -50,6 +56,62 @@ def render_tweet_markdown(
 
     lines.extend(["## Source", "", f"[Original tweet]({record.url})", ""])
     return "\n".join(lines)
+
+
+def _render_content_blocks(
+    blocks: list[TweetContentBlock],
+    *,
+    page_path: Path,
+    docs_dir: Path,
+    title: str | None = None,
+) -> list[str]:
+    lines: list[str] = []
+    title_skipped = False
+    for block in blocks:
+        if block.block_type == "text" and block.text.strip():
+            text = block.text
+            if title and not title_skipped:
+                text = _drop_leading_title(text, title)
+                title_skipped = True
+            _append_block(lines, _render_text_lines(text))
+        elif block.block_type in {"image", "video", "media"} and block.media is not None:
+            _append_block(lines, [_render_media(block.media, page_path=page_path, docs_dir=docs_dir)])
+    while lines and lines[-1] == "":
+        lines.pop()
+    return lines
+
+
+def _drop_leading_title(text: str, title: str) -> str:
+    lines = text.replace("\r\n", "\n").split("\n")
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    if lines and _normalize_text(lines[0]) == _normalize_text(title):
+        lines.pop(0)
+    return "\n".join(lines).strip()
+
+
+def _normalize_text(value: str) -> str:
+    return " ".join(value.split())
+
+
+def _append_block(lines: list[str], block_lines: list[str]) -> None:
+    if not block_lines:
+        return
+    if lines and lines[-1] != "":
+        lines.append("")
+    lines.extend(block_lines)
+    if lines and lines[-1] != "":
+        lines.append("")
+
+
+def _render_text_lines(text: str) -> list[str]:
+    paragraphs = [line.strip() for line in text.replace("\r\n", "\n").split("\n") if line.strip()]
+    lines: list[str] = []
+    for paragraph in paragraphs:
+        if lines:
+            lines.append("")
+        lines.append(paragraph)
+    return lines
 
 
 def _render_media(media: TweetMedia, *, page_path: Path, docs_dir: Path) -> str:
@@ -87,6 +149,12 @@ def _relative_path(target: Path, start: Path) -> str:
         return target.as_posix()
 
 
+def _heading(record: TweetRecord, *, published_date: str) -> str:
+    if record.title:
+        return record.title
+    return f"@{_username(record.author_username)}: {published_date}"
+
+
 def _date_part(value: str) -> str:
     return value[:10] if value else "unknown-date"
 
@@ -97,8 +165,8 @@ def _username(value: str | None) -> str:
     return value[1:] if value.startswith("@") else value
 
 
-def _escape_yaml(value: str) -> str:
-    return str(value).replace("\\", "\\\\").replace('"', '\\"')
+def _escape_yaml(value: str | None) -> str:
+    return str(value or "").replace("\\", "\\\\").replace('"', '\\"')
 
 
 def _escape_tag(value: str) -> str:
@@ -106,5 +174,3 @@ def _escape_tag(value: str) -> str:
     if not text or any(char in text for char in ':#[]{},"\''):
         return f'"{_escape_yaml(text)}"'
     return text
-
-

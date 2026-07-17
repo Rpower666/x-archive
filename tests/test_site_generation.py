@@ -58,6 +58,26 @@ class SiteGenerationTests(unittest.TestCase):
             self.assertIn("[@alice: 2026-06-24](2026/06/111.md)", tweets_index)
             self.assertIn("[@bob: 2026-05-01](2026/05/222.md)", tweets_index)
             self.assertIn("User-agent: *\nDisallow: /\n", robots)
+    def test_uses_record_title_for_page_filename(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            docs_dir = Path(tmp) / "docs"
+            title = "Codex App别再一条线程聊到底：这样拆任务，AI 才不会互相打架"
+            record = TweetRecord(
+                tweet_id="2078053760098840772",
+                url="https://x.com/afei_ai/status/2078053760098840772",
+                author_name="AFei Liang",
+                author_username="afei_ai",
+                published_at="2026-07-17T09:46:39.000Z",
+                title=title,
+                text="Body",
+            )
+
+            report = write_archive_site([record], docs_dir=docs_dir)
+
+            page = docs_dir / "tweets" / "2026" / "07" / f"{title}.md"
+            self.assertTrue(page.exists())
+            self.assertIn(page, report.written_files)
+            self.assertIn(f"[{title}](<2026/07/{title}.md>)", (docs_dir / "tweets" / "index.md").read_text(encoding="utf-8"))
 
     def test_overwrites_same_tweet_id_without_duplicate_index_entries(self):
         with tempfile.TemporaryDirectory() as tmp:

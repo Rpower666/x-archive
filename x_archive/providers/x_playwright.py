@@ -14,14 +14,17 @@ from __future__ import annotations
 import os
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlparse
 
-from x_archive.models import TweetMedia, TweetRecord
+from x_archive.models import TweetContentBlock, TweetMedia, TweetRecord
 from x_archive.providers.base import XProvider
 
 
 STORAGE_STATE_ENV = "X_ARCHIVE_PLAYWRIGHT_STORAGE_STATE"
+CHROME_EXECUTABLE_ENV = "X_ARCHIVE_CHROME_EXECUTABLE"
+DEFAULT_CHROME_EXECUTABLE_PATH = Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
+DEFAULT_STORAGE_STATE_PATH = Path(".x_archive/auth/default.json")
 DEFAULT_NAVIGATION_TIMEOUT_MS = 30_000
 TWEET_ARTICLE_SELECTOR = 'article[data-testid="tweet"]'
 
@@ -46,13 +49,30 @@ def resolve_storage_state_path(
     *,
     env: dict[str, str] | os._Environ[str] | None = None,
 ) -> Path | None:
-    """Resolve storage state from an explicit path or provider env var."""
+    """Resolve storage state from an explicit path, env var, or default auth file."""
 
     env_values = os.environ if env is None else env
     candidate = storage_state_path or env_values.get(STORAGE_STATE_ENV)
     if not candidate:
-        return None
+        return DEFAULT_STORAGE_STATE_PATH
     return Path(candidate).expanduser()
+
+
+def resolve_chrome_executable_path(
+    executable_path: str | os.PathLike[str] | None = None,
+    *,
+    env: dict[str, str] | os._Environ[str] | None = None,
+    path_exists: Callable[[Path], bool] = Path.is_file,
+) -> Path | None:
+    """Resolve an explicit Chrome path or the standard Windows installation."""
+
+    env_values = os.environ if env is None else env
+    candidate = executable_path or env_values.get(CHROME_EXECUTABLE_ENV)
+    if candidate:
+        return Path(candidate).expanduser()
+    if path_exists(DEFAULT_CHROME_EXECUTABLE_PATH):
+        return DEFAULT_CHROME_EXECUTABLE_PATH
+    return None
 
 
 def parse_tweet_id_from_url(url: str) -> str:
@@ -124,6 +144,26 @@ def _status_href_for_tweet(snapshot: dict[str, Any], fallback_tweet_id: str | No
     return None
 
 
+def _title_from_text(text: str) -> str | None:
+    for line in text.replace("\r\n", "\n").split("\n"):
+        candidate = line.strip()
+        if candidate:
+            return candidate
+    return None
+
+
+def _media_from_snapshot_item(item: dict[str, Any], seen_media: set[str]) -> TweetMedia | None:
+    remote_url = str(item.get("src") or "").strip()
+    if not remote_url or remote_url in seen_media or not _looks_like_tweet_media(remote_url):
+        return None
+    seen_media.add(remote_url)
+    return TweetMedia(
+        url=remote_url,
+        media_type=_media_type_from_url(remote_url),
+        alt_text=str(item.get("alt") or "") or None,
+    )
+
+
 def tweet_record_from_article_snapshot(
     snapshot: dict[str, Any],
     *,
@@ -144,39 +184,55 @@ def tweet_record_from_article_snapshot(
         tweet_id = parse_tweet_id_from_url(page_url)
 
     canonical_url = normalize_tweet_url(status_href or page_url)
-    tweet_texts = [str(text).strip() for text in snapshot.get("tweet_texts", []) if str(text).strip()]
-    text = "\n\n".join(tweet_texts).strip()
-    if not text:
-        text = str(snapshot.get("inner_text") or "").strip()
-
+    content_blocks: list[TweetContentBlock] = []
+    tweet_texts: list[str] = []
     seen_media: set[str] = set()
     media: list[TweetMedia] = []
-    for item in snapshot.get("media", []):
-        remote_url = str(item.get("src") or "").strip()
-        if not remote_url or remote_url in seen_media or not _looks_like_tweet_media(remote_url):
+
+    for block in snapshot.get("content_blocks", []):
+        block_type = str(block.get("type") or "").strip().lower()
+        if block_type == "text":
+            block_text = str(block.get("text") or "").strip()
+            if block_text:
+                tweet_texts.append(block_text)
+                content_blocks.append(TweetContentBlock(block_type="text", text=block_text))
             continue
-        seen_media.add(remote_url)
-        media.append(
-            TweetMedia(
-                url=remote_url,
-                media_type=_media_type_from_url(remote_url),
-                alt_text=str(item.get("alt") or "") or None,
-            )
-        )
+
+        if block_type in {"image", "video", "media"}:
+            media_item = _media_from_snapshot_item(block, seen_media)
+            if media_item is None:
+                continue
+            media.append(media_item)
+            content_blocks.append(TweetContentBlock(block_type=media_item.media_type, media=media_item))
+
+    if not tweet_texts:
+        tweet_texts = [str(text).strip() for text in snapshot.get("tweet_texts", []) if str(text).strip()]
+
+    body_text = "\n\n".join(tweet_texts).strip()
+    if not body_text:
+        body_text = str(snapshot.get("inner_text") or "").strip()
+
+    for item in snapshot.get("media", []):
+        media_item = _media_from_snapshot_item(item, seen_media)
+        if media_item is not None:
+            media.append(media_item)
 
     return TweetRecord(
         tweet_id=tweet_id,
         url=canonical_url,
+        title=_title_from_text(body_text),
         author_username=author_from_tweet_url(status_href or page_url),
-        text=text,
+        text=body_text,
         published_at=snapshot.get("published_at") or None,
         media=media,
+        content_blocks=content_blocks,
         raw={
             "provider": "x_playwright",
             "page_url": page_url,
             "status_href": status_href,
             "snapshot": snapshot,
             "media_contract": "remote_url is retained; downstream downloaders may add local_path.",
+            "content_blocks_contract": "text and media blocks preserve source order when available.",
         },
     )
 
@@ -188,10 +244,12 @@ class XPlaywrightProvider(XProvider):
         self,
         *,
         storage_state_path: str | os.PathLike[str] | None = None,
+        chrome_executable_path: str | os.PathLike[str] | None = None,
         headless: bool = True,
         timeout_ms: int = DEFAULT_NAVIGATION_TIMEOUT_MS,
     ) -> None:
         self.storage_state_path = resolve_storage_state_path(storage_state_path)
+        self.chrome_executable_path = resolve_chrome_executable_path(chrome_executable_path)
         self.headless = headless
         self.timeout_ms = timeout_ms
 
@@ -270,7 +328,10 @@ class XPlaywrightProvider(XProvider):
             def __enter__(manager_self):
                 manager_self.playwright = sync_playwright().start()
                 try:
-                    manager_self.browser = manager_self.playwright.chromium.launch(headless=self.headless)
+                    launch_options: dict[str, Any] = {"headless": self.headless}
+                    if self.chrome_executable_path is not None:
+                        launch_options["executable_path"] = str(self.chrome_executable_path)
+                    manager_self.browser = manager_self.playwright.chromium.launch(**launch_options)
                     manager_self.context = manager_self.browser.new_context(
                         storage_state=str(storage_state),
                         viewport={"width": 1280, "height": 1200},
@@ -327,13 +388,82 @@ class XPlaywrightProvider(XProvider):
     def _article_snapshot(self, article: Any) -> dict[str, Any]:
         return article.evaluate(
             """(node) => {
+                const skipText = new Set([
+                    'Article', 'Conversation', 'See new posts', 'Want to publish your own Article?',
+                    'Upgrade to Premium', 'Views', 'View keyboard shortcuts'
+                ]);
+                const isMetric = (text) => /^(\\d+[\\d,.]*K?|\\d+[\\d,.]*M?)$/.test(text.trim());
+                const visibleRect = (element) => {
+                    const rect = element.getBoundingClientRect();
+                    return rect.width > 0 && rect.height > 0 ? rect : null;
+                };
+                const hasBetterTextParent = (element, text) => {
+                    let parent = element.parentElement;
+                    while (parent && parent !== node) {
+                        const parentText = (parent.innerText || '').trim();
+                        if (parentText && !parentText.includes('\\n')) {
+                            if (parentText === text) return true;
+                            if (parentText.length < 240 && parentText.includes(text)) return true;
+                        }
+                        parent = parent.parentElement;
+                    }
+                    return false;
+                };
+                const textBlocks = Array.from(node.querySelectorAll('[data-testid="twitter-article-title"], [data-testid="tweetText"], h1, h2, div, span'))
+                    .map((element) => {
+                        const rect = visibleRect(element);
+                        const text = (element.innerText || '').trim();
+                        return { element, rect, text };
+                    })
+                    .filter((item) => {
+                        if (!item.rect || !item.text || item.text.includes('\\n')) return false;
+                        if (skipText.has(item.text) || item.text.startsWith('@') || isMetric(item.text)) return false;
+                        if (hasBetterTextParent(item.element, item.text)) return false;
+                        if (item.element.closest('[data-testid="User-Name"]')) return false;
+                        if (item.element.closest('[data-testid="retweet"], [data-testid="like"], [data-testid="reply"]')) return false;
+                        return true;
+                    })
+                    .map((item) => ({
+                        type: 'text',
+                        text: item.text,
+                        top: item.rect.top,
+                        height: item.rect.height,
+                        testid: item.element.getAttribute('data-testid') || ''
+                    }));
+                const mediaBlocks = Array.from(node.querySelectorAll('img[src*="pbs.twimg.com/media"], video, video source'))
+                    .map((element) => {
+                        const rect = visibleRect(element);
+                        const src = element.currentSrc || element.src || '';
+                        const source = src || (element.querySelector ? (element.querySelector('source')?.src || '') : '');
+                        const type = element.tagName && element.tagName.toLowerCase() === 'img' ? 'image' : 'video';
+                        return {
+                            type,
+                            src: source,
+                            alt: element.alt || element.getAttribute('aria-label') || 'Image',
+                            top: rect ? rect.top : Number.MAX_SAFE_INTEGER,
+                            height: rect ? rect.height : 0
+                        };
+                    })
+                    .filter((block) => block.src);
+                const seenText = new Set();
+                const contentBlocks = textBlocks.concat(mediaBlocks)
+                    .sort((a, b) => (a.top - b.top) || (b.height - a.height))
+                    .filter((block) => {
+                        if (block.type !== 'text') return true;
+                        const key = block.text;
+                        if (seenText.has(key)) return false;
+                        seenText.add(key);
+                        return true;
+                    })
+                    .map(({top, height, testid, ...block}) => block);
                 const anchorData = Array.from(node.querySelectorAll('a')).map((anchor) => ({
                     href: anchor.href || '',
                     text: anchor.innerText || '',
                     ariaLabel: anchor.getAttribute('aria-label') || ''
                 }));
-                const tweetTexts = Array.from(node.querySelectorAll('[data-testid="tweetText"]'))
-                    .map((element) => element.innerText || '');
+                const tweetTexts = contentBlocks
+                    .filter((block) => block.type === 'text')
+                    .map((block) => block.text || '');
                 const time = node.querySelector('time');
                 const imageMedia = Array.from(node.querySelectorAll('img')).map((img) => ({
                     src: img.currentSrc || img.src || '',
@@ -347,10 +477,9 @@ class XPlaywrightProvider(XProvider):
                     inner_text: node.innerText || '',
                     anchors: anchorData,
                     tweet_texts: tweetTexts,
+                    content_blocks: contentBlocks,
                     published_at: time ? time.getAttribute('datetime') : null,
                     media: imageMedia.concat(videoMedia)
                 };
             }"""
         )
-
-

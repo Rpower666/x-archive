@@ -1,7 +1,11 @@
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from x_archive.providers.x_playwright import (
+    CHROME_EXECUTABLE_ENV,
+    DEFAULT_CHROME_EXECUTABLE_PATH,
+    DEFAULT_STORAGE_STATE_PATH,
     STORAGE_STATE_ENV,
     XPlaywrightProvider,
     XPlaywrightProviderConfigError,
@@ -9,12 +13,29 @@ from x_archive.providers.x_playwright import (
     normalize_tweet_url,
     normalize_username,
     parse_tweet_id_from_url,
+    resolve_chrome_executable_path,
     resolve_storage_state_path,
     tweet_record_from_article_snapshot,
 )
 
 
 class PlaywrightProviderConfigTests(unittest.TestCase):
+    def test_resolves_system_chrome_from_default_windows_path(self):
+        path = resolve_chrome_executable_path(
+            env={},
+            path_exists=lambda value: value == DEFAULT_CHROME_EXECUTABLE_PATH,
+        )
+
+        self.assertEqual(path, DEFAULT_CHROME_EXECUTABLE_PATH)
+
+    def test_resolves_explicit_chrome_before_env(self):
+        path = resolve_chrome_executable_path(
+            "explicit-chrome.exe",
+            env={CHROME_EXECUTABLE_ENV: "env-chrome.exe"},
+            path_exists=lambda value: True,
+        )
+
+        self.assertEqual(path, Path("explicit-chrome.exe"))
     def test_resolves_explicit_storage_state_before_env(self):
         path = resolve_storage_state_path("state.json", env={STORAGE_STATE_ENV: "env-state.json"})
 
@@ -25,8 +46,10 @@ class PlaywrightProviderConfigTests(unittest.TestCase):
 
         self.assertEqual(path.name, "env-state.json")
 
-    def test_missing_storage_state_returns_none(self):
-        self.assertIsNone(resolve_storage_state_path(env={}))
+    def test_missing_storage_state_uses_default_auth_file(self):
+        path = resolve_storage_state_path(env={})
+
+        self.assertEqual(path, DEFAULT_STORAGE_STATE_PATH)
 
     def test_provider_can_be_constructed_from_storage_state_path(self):
         provider = XPlaywrightProvider(storage_state_path="state.json")
@@ -34,11 +57,15 @@ class PlaywrightProviderConfigTests(unittest.TestCase):
         self.assertEqual(provider.storage_state_path, Path("state.json"))
 
     def test_provider_reports_missing_storage_state_before_browser_launch(self):
-        provider = XPlaywrightProvider()
+        with patch(
+            "x_archive.providers.x_playwright.DEFAULT_STORAGE_STATE_PATH",
+            Path("definitely-missing-default-state.json"),
+        ):
+            provider = XPlaywrightProvider()
 
         with self.assertRaisesRegex(
             XPlaywrightProviderConfigError,
-            f"Missing Playwright login state.*{STORAGE_STATE_ENV}",
+            f"storage_state file does not exist.*{STORAGE_STATE_ENV}",
         ):
             provider.fetch_tweet_by_url("https://x.com/example/status/1234567890")
 
@@ -112,6 +139,30 @@ class TweetSnapshotParsingTests(unittest.TestCase):
         self.assertEqual(record.media[0].media_type, "image")
         self.assertEqual(record.media[0].local_path, None)
         self.assertIn("media_contract", record.raw)
+    def test_builds_ordered_content_blocks_from_snapshot(self):
+        snapshot = {
+            "anchors": [
+                {"href": "https://x.com/example/status/1234567890", "text": "", "ariaLabel": ""},
+            ],
+            "content_blocks": [
+                {"type": "text", "text": "Title line\nFirst paragraph"},
+                {"type": "image", "src": "https://pbs.twimg.com/media/one?format=jpg&name=large", "alt": "first image"},
+                {"type": "text", "text": "Second paragraph"},
+            ],
+            "published_at": "2026-06-24T10:30:00.000Z",
+            "media": [],
+        }
+
+        record = tweet_record_from_article_snapshot(
+            snapshot,
+            page_url="https://x.com/example/status/1234567890",
+        )
+
+        self.assertEqual(record.title, "Title line")
+        self.assertEqual(record.text, "Title line\nFirst paragraph\n\nSecond paragraph")
+        self.assertEqual(len(record.media), 1)
+        self.assertEqual([block.block_type for block in record.content_blocks], ["text", "image", "text"])
+        self.assertIs(record.content_blocks[1].media, record.media[0])
 
     def test_uses_fallback_id_for_i_web_status_url(self):
         snapshot = {
@@ -132,5 +183,3 @@ class TweetSnapshotParsingTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
-

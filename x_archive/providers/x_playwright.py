@@ -27,6 +27,7 @@ DEFAULT_CHROME_EXECUTABLE_PATH = Path(r"C:\Program Files\Google\Chrome\Applicati
 DEFAULT_STORAGE_STATE_PATH = Path(".x_archive/auth/default.json")
 DEFAULT_NAVIGATION_TIMEOUT_MS = 30_000
 TWEET_ARTICLE_SELECTOR = 'article[data-testid="tweet"]'
+SHOW_ORIGINAL_LABELS = ("Show original", "显示原文")
 
 _STATUS_ID_RE = re.compile(r"/status(?:es)?/(\d+)")
 _USERNAME_RE = re.compile(r"^@?([A-Za-z0-9_]{1,15})$")
@@ -144,6 +145,41 @@ def _status_href_for_tweet(snapshot: dict[str, Any], fallback_tweet_id: str | No
     return None
 
 
+def show_original_if_available(article: Any) -> bool:
+    """Switch an auto-translated tweet back to its source language."""
+
+    for label in SHOW_ORIGINAL_LABELS:
+        control = article.get_by_text(label, exact=True)
+        if control.count():
+            target = control.first
+            target.click()
+            target.wait_for(state="hidden", timeout=5_000)
+            return True
+    return False
+
+
+def _expanded_tco_url(anchor: dict[str, Any]) -> str | None:
+    href = str(anchor.get("href") or "").strip()
+    if urlparse(href).netloc.lower() != "t.co":
+        return None
+
+    text_content = str(anchor.get("text_content") or "")
+    candidate = re.sub(r"\s+", "", text_content).removesuffix("…")
+    if candidate.startswith(("https://", "http://")):
+        return candidate
+    return href or None
+
+
+def _expand_links_in_text(text: str, anchors: list[dict[str, Any]]) -> str:
+    expanded = text
+    for anchor in anchors:
+        visible = str(anchor.get("text") or "")
+        replacement = _expanded_tco_url(anchor)
+        if visible and replacement:
+            expanded = expanded.replace(visible, replacement)
+    return expanded
+
+
 def _title_from_text(text: str) -> str | None:
     for line in text.replace("\r\n", "\n").split("\n"):
         candidate = line.strip()
@@ -176,6 +212,7 @@ def tweet_record_from_article_snapshot(
     assumptions without launching a real browser.
     """
 
+    anchors = list(snapshot.get("anchors", []))
     status_href = _status_href_for_tweet(snapshot, fallback_tweet_id)
     tweet_id = fallback_tweet_id
     if status_href:
@@ -192,7 +229,7 @@ def tweet_record_from_article_snapshot(
     for block in snapshot.get("content_blocks", []):
         block_type = str(block.get("type") or "").strip().lower()
         if block_type == "text":
-            block_text = str(block.get("text") or "").strip()
+            block_text = _expand_links_in_text(str(block.get("text") or ""), anchors).strip()
             if block_text:
                 tweet_texts.append(block_text)
                 content_blocks.append(TweetContentBlock(block_type="text", text=block_text))
@@ -206,11 +243,15 @@ def tweet_record_from_article_snapshot(
             content_blocks.append(TweetContentBlock(block_type=media_item.media_type, media=media_item))
 
     if not tweet_texts:
-        tweet_texts = [str(text).strip() for text in snapshot.get("tweet_texts", []) if str(text).strip()]
+        tweet_texts = [
+            _expand_links_in_text(str(value), anchors).strip()
+            for value in snapshot.get("tweet_texts", [])
+            if str(value).strip()
+        ]
 
     body_text = "\n\n".join(tweet_texts).strip()
     if not body_text:
-        body_text = str(snapshot.get("inner_text") or "").strip()
+        body_text = _expand_links_in_text(str(snapshot.get("inner_text") or ""), anchors).strip()
 
     for item in snapshot.get("media", []):
         media_item = _media_from_snapshot_item(item, seen_media)
@@ -386,6 +427,7 @@ class XPlaywrightProvider(XProvider):
             records_by_id.setdefault(record.tweet_id, record)
 
     def _article_snapshot(self, article: Any) -> dict[str, Any]:
+        show_original_if_available(article)
         return article.evaluate(
             """(node) => {
                 const skipText = new Set([
@@ -409,7 +451,7 @@ class XPlaywrightProvider(XProvider):
                     }
                     return false;
                 };
-                const textBlocks = Array.from(node.querySelectorAll('[data-testid="twitter-article-title"], [data-testid="tweetText"], h1, h2, div, span'))
+                const fallbackTextBlocks = Array.from(node.querySelectorAll('[data-testid="twitter-article-title"], h1, h2, div, span'))
                     .map((element) => {
                         const rect = visibleRect(element);
                         const text = (element.innerText || '').trim();
@@ -430,6 +472,21 @@ class XPlaywrightProvider(XProvider):
                         height: item.rect.height,
                         testid: item.element.getAttribute('data-testid') || ''
                     }));
+                const tweetTextBlocks = Array.from(node.querySelectorAll('[data-testid="tweetText"]'))
+                    .map((element) => {
+                        const rect = visibleRect(element);
+                        const text = (element.innerText || '').trim();
+                        if (!rect || !text) return null;
+                        return {
+                            type: 'text',
+                            text,
+                            top: rect.top,
+                            height: rect.height,
+                            testid: 'tweetText'
+                        };
+                    })
+                    .filter(Boolean);
+                const textBlocks = tweetTextBlocks.length ? tweetTextBlocks : fallbackTextBlocks;
                 const mediaBlocks = Array.from(node.querySelectorAll('img[src*="pbs.twimg.com/media"], video, video source'))
                     .map((element) => {
                         const rect = visibleRect(element);
@@ -459,6 +516,7 @@ class XPlaywrightProvider(XProvider):
                 const anchorData = Array.from(node.querySelectorAll('a')).map((anchor) => ({
                     href: anchor.href || '',
                     text: anchor.innerText || '',
+                    text_content: anchor.textContent || '',
                     ariaLabel: anchor.getAttribute('aria-label') || ''
                 }));
                 const tweetTexts = contentBlocks

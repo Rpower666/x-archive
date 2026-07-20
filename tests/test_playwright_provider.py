@@ -1,6 +1,6 @@
 import unittest
-from unittest.mock import patch
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 from x_archive.providers.x_playwright import (
     CHROME_EXECUTABLE_ENV,
@@ -15,6 +15,7 @@ from x_archive.providers.x_playwright import (
     parse_tweet_id_from_url,
     resolve_chrome_executable_path,
     resolve_storage_state_path,
+    show_original_if_available,
     tweet_record_from_article_snapshot,
 )
 
@@ -36,6 +37,7 @@ class PlaywrightProviderConfigTests(unittest.TestCase):
         )
 
         self.assertEqual(path, Path("explicit-chrome.exe"))
+
     def test_resolves_explicit_storage_state_before_env(self):
         path = resolve_storage_state_path("state.json", env={STORAGE_STATE_ENV: "env-state.json"})
 
@@ -78,6 +80,7 @@ class PlaywrightProviderConfigTests(unittest.TestCase):
             f"storage_state file does not exist.*{STORAGE_STATE_ENV}",
         ):
             provider.fetch_tweet_by_url("https://x.com/example/status/1234567890")
+
 
 class TweetUrlParsingTests(unittest.TestCase):
     def test_extracts_tweet_id_from_x_status_url(self):
@@ -139,6 +142,7 @@ class TweetSnapshotParsingTests(unittest.TestCase):
         self.assertEqual(record.media[0].media_type, "image")
         self.assertEqual(record.media[0].local_path, None)
         self.assertIn("media_contract", record.raw)
+
     def test_builds_ordered_content_blocks_from_snapshot(self):
         snapshot = {
             "anchors": [
@@ -179,6 +183,57 @@ class TweetSnapshotParsingTests(unittest.TestCase):
 
         self.assertEqual(record.tweet_id, "1234567890")
         self.assertIsNone(record.author_username)
+
+    def test_replaces_wrapped_tco_text_with_expanded_url(self):
+        visible_url = "https://\ngithub.com/mcncarl/yichen\n-skills/tree/main/example\n…"
+        snapshot = {
+            "anchors": [
+                {"href": "https://x.com/example/status/1234567890", "text": ""},
+                {
+                    "href": "https://t.co/short",
+                    "text": visible_url,
+                    "text_content": "https://github.com/mcncarl/yichen-skills/tree/main/example…",
+                },
+            ],
+            "content_blocks": [
+                {"type": "text", "text": f"中文正文\n\n{visible_url}"},
+            ],
+            "media": [],
+        }
+
+        record = tweet_record_from_article_snapshot(
+            snapshot,
+            page_url="https://x.com/example/status/1234567890",
+        )
+
+        self.assertEqual(
+            record.text,
+            "中文正文\n\nhttps://github.com/mcncarl/yichen-skills/tree/main/example",
+        )
+
+
+class OriginalLanguageSelectionTests(unittest.TestCase):
+    def test_clicks_show_original_before_extracting_translated_tweet(self):
+        article = Mock()
+        show_original = Mock()
+        show_original.first = show_original
+        show_original.count.return_value = 1
+        article.get_by_text.return_value = show_original
+
+        changed = show_original_if_available(article)
+
+        self.assertTrue(changed)
+        article.get_by_text.assert_called_once_with("Show original", exact=True)
+        show_original.click.assert_called_once_with()
+        show_original.wait_for.assert_called_once_with(state="hidden", timeout=5_000)
+
+    def test_leaves_english_original_unchanged_when_translation_is_absent(self):
+        article = Mock()
+        article.get_by_text.return_value.count.return_value = 0
+
+        changed = show_original_if_available(article)
+
+        self.assertFalse(changed)
 
 
 if __name__ == "__main__":

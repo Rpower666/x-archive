@@ -1,5 +1,6 @@
 # Tweets
 
+- [骡子的税表：拉磨的个税一分不少，开磨坊的一分没有](2026/07/骡子的税表：拉磨的个税一分不少，开磨坊的一分没有.md)
 - [每天练口语，却总觉得没进步？用 GPT Live + Obsidian 把每次开口变成可追踪的成长记录](<2026/07/每天练口语，却总觉得没进步？用 GPT Live + Obsidian 把每次开口变成可追踪的成长记录.md>)
 - [总结一下我开源的Skills大全：](2026/07/总结一下我开源的Skills大全：.md)
 - [Translated from Chinese](<2026/07/Translated from Chinese.md>)
